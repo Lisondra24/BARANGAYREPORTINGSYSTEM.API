@@ -1,5 +1,6 @@
 ﻿using Dapper;
 using BarangayReportingAPI.Model;
+using BarangayReportingAPI.Services;
 using BARANGAYREPORTINGSYSTEM.API.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -21,13 +22,18 @@ namespace BarangayReportingAPI.Controllers
         private readonly IConfiguration _cfg;
         private readonly IWebHostEnvironment _env;
         private readonly IEmailService _email;
+        private readonly IFileStorageService _files;
 
-        public AdminController(IConfiguration cfg, IWebHostEnvironment env, IEmailService email)
+        public AdminController(IConfiguration cfg, IWebHostEnvironment env, IEmailService email, IFileStorageService files)
         {
             _cfg = cfg;
             _env = env;
             _email = email;
+            _files = files;
         }
+
+        // every status a complaint can have (Pending -> In Progress -> Resolved)
+        private static readonly string[] AllowedStatuses = { "Pending", "In Progress", "Resolved" };
 
         private SqlConnection Db() => new SqlConnection(_cfg["ConnectionStrings:BarangayReportingDb"]);
         private IActionResult Done(object? data = null, string msg = "Success") => Ok(new { Status = 200, Message = msg, Data = data });
@@ -39,13 +45,42 @@ namespace BarangayReportingAPI.Controllers
             public string Status { get; set; } = "";
         }
 
-        // NEW: used by Verify to read the user before approving / rejecting
+        // used by Verify to read the user before approving / rejecting
         private class PendingUser
         {
             public string FullName { get; set; } = "";
             public string Email { get; set; } = "";
             public string VerificationStatus { get; set; } = "";
         }
+
+        // ---------- audit log helpers ----------
+        // The PHP site sends the admin's real IP in X-Forwarded-For (see includes/api.php)
+        private string ClientIp()
+        {
+            var fwd = Request.Headers["X-Forwarded-For"].FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(fwd)) return fwd.Split(',')[0].Trim();
+            return HttpContext.Connection.RemoteIpAddress?.ToString() ?? "";
+        }
+
+        // userName = null -> the admin's current name is looked up from dbo.Admins.
+        // Never throws, so a logging problem can't break the real action.
+        private async Task Audit(SqlConnection db, int? adminId, string? userName, string category, string details, bool failed = false)
+        {
+            try
+            {
+                if (details.Length > 500) details = details.Substring(0, 500);
+                await db.ExecuteAsync(@"
+                    INSERT INTO dbo.AuditLogs (AdminId, UserName, Category, Details, IpAddress, IsFailed)
+                    VALUES (@adminId,
+                            COALESCE(@userName, (SELECT FullName FROM dbo.Admins WHERE AdminId = @adminId)),
+                            @category, @details, @ip, @failed)",
+                    new { adminId, userName, category, details, ip = ClientIp(), failed });
+            }
+            catch { }
+        }
+
+        private static async Task<string> UserNameOf(SqlConnection db, int id) =>
+            await db.QueryFirstOrDefaultAsync<string>("SELECT FullName FROM dbo.Users WHERE UserId = @id", new { id }) ?? ("user #" + id);
 
         // ---------- admin login ----------
         [AllowAnonymous]
@@ -58,7 +93,13 @@ namespace BarangayReportingAPI.Controllers
                 commandType: CommandType.StoredProcedure);
 
             if (a == null || !BCrypt.Net.BCrypt.Verify(req.Password, a.PasswordHash))
+            {
+                await Audit(db, a?.AdminId, req.EmailOrUsername, "Login", "Failed sign-in attempt", true);
                 return BadRequest(new { Status = 400, Message = "Invalid Email/Username or Password" });
+            }
+
+            await db.ExecuteAsync("UPDATE dbo.Admins SET LastSeenAt = GETDATE() WHERE AdminId = @id", new { id = a.AdminId });
+            await Audit(db, a.AdminId, null, "Login", "Signed in");
 
             var jwt = _cfg.GetSection("JwtSettings");
             var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwt["SecretKey"]!));
@@ -80,7 +121,157 @@ namespace BarangayReportingAPI.Controllers
             });
         }
 
+        // ---------- my account (settings) ----------
+        // The admin id comes from the "sub" claim of the JWT (Program.cs has MapInboundClaims = false)
+        private int AdminId => int.Parse(User.FindFirst("sub")!.Value);
+
+        // deletes the old profile picture file, only if it is inside uploads/profiles/admin_*
+        private void RemoveOldPhoto(string? rel)
+        {
+            if (string.IsNullOrEmpty(rel) || !rel.StartsWith("uploads/profiles/admin_")) return;
+
+            var root = Path.GetFullPath(_env.WebRootPath);
+            var full = Path.GetFullPath(Path.Combine(root, rel));
+            if (full.StartsWith(root + Path.DirectorySeparatorChar) && System.IO.File.Exists(full))
+                System.IO.File.Delete(full);
+        }
+
+        // the page pings this every minute while an admin is working, so "online now" is accurate
+        [HttpPost("heartbeat")]
+        public async Task<IActionResult> Heartbeat()
+        {
+            using var db = Db();
+            await db.ExecuteAsync("UPDATE dbo.Admins SET LastSeenAt = GETDATE() WHERE AdminId = @id", new { id = AdminId });
+            return Done();
+        }
+
+        [HttpGet("account/me")]
+        public async Task<IActionResult> Me()
+        {
+            using var db = Db();
+            var a = await db.QueryFirstOrDefaultAsync(
+                "SELECT AdminId, FullName, Username, Email, ProfilePicturePath, CreatedAt FROM dbo.Admins WHERE AdminId = @id",
+                new { id = AdminId });
+
+            if (a == null)
+                return NotFound(new { Status = 404, Message = "Account not found." });
+
+            return Done(a);
+        }
+
+        [HttpPut("account/me")]
+        public async Task<IActionResult> UpdateMe([FromBody] AdminUpdateProfileRequest req)
+        {
+            var name = (req.FullName ?? "").Trim();
+            if (name.Length == 0 || name.Length > 150)
+                return BadRequest(new { Status = 400, Message = "Enter your full name (up to 150 characters)." });
+
+            using var db = Db();
+            await db.ExecuteAsync("UPDATE dbo.Admins SET FullName = @name WHERE AdminId = @id",
+                new { name, id = AdminId });
+
+            await Audit(db, AdminId, null, "Settings", "Updated their profile name");
+            return Done(new { fullName = name }, "Profile updated.");
+        }
+
+        [HttpPost("account/photo")]
+        [RequestSizeLimit(6_000_000)]
+        public async Task<IActionResult> UploadPhoto(IFormFile photo)
+        {
+            if (photo == null || photo.Length == 0)
+                return BadRequest(new { Status = 400, Message = "Choose a photo first." });
+            if (photo.Length > 5 * 1024 * 1024)
+                return BadRequest(new { Status = 400, Message = "The photo must be under 5 MB." });
+            if (photo.ContentType is not ("image/jpeg" or "image/png" or "image/webp"))
+                return BadRequest(new { Status = 400, Message = "Only JPG, PNG or WEBP images are allowed." });
+
+            using var db = Db();
+            var old = await db.QueryFirstOrDefaultAsync<string?>(
+                "SELECT ProfilePicturePath FROM dbo.Admins WHERE AdminId = @id", new { id = AdminId });
+
+            var path = await _files.SaveAdminPhotoAsync(photo, AdminId);
+            await db.ExecuteAsync("UPDATE dbo.Admins SET ProfilePicturePath = @path WHERE AdminId = @id",
+                new { path, id = AdminId });
+
+            RemoveOldPhoto(old);
+            await Audit(db, AdminId, null, "Settings", "Changed their profile photo");
+            return Done(new { profilePicturePath = path }, "Profile photo updated.");
+        }
+
+        [HttpDelete("account/photo")]
+        public async Task<IActionResult> RemovePhoto()
+        {
+            using var db = Db();
+            var old = await db.QueryFirstOrDefaultAsync<string?>(
+                "SELECT ProfilePicturePath FROM dbo.Admins WHERE AdminId = @id", new { id = AdminId });
+
+            await db.ExecuteAsync("UPDATE dbo.Admins SET ProfilePicturePath = NULL WHERE AdminId = @id",
+                new { id = AdminId });
+
+            RemoveOldPhoto(old);
+            await Audit(db, AdminId, null, "Settings", "Removed their profile photo");
+            return Done(null, "Profile photo removed.");
+        }
+
+        [HttpPatch("account/password")]
+        public async Task<IActionResult> ChangePassword([FromBody] AdminChangePasswordRequest req)
+        {
+            var cur = req.CurrentPassword ?? "";
+            var neu = req.NewPassword ?? "";
+
+            if (neu.Length < 8 || neu.Length > 72)
+                return BadRequest(new { Status = 400, Message = "The new password must be 8 to 72 characters." });
+            if (neu == cur)
+                return BadRequest(new { Status = 400, Message = "Choose a password different from the current one." });
+
+            using var db = Db();
+            var hash = await db.QueryFirstOrDefaultAsync<string>(
+                "SELECT PasswordHash FROM dbo.Admins WHERE AdminId = @id", new { id = AdminId });
+
+            if (hash == null || !BCrypt.Net.BCrypt.Verify(cur, hash))
+            {
+                await Audit(db, AdminId, null, "Settings", "Failed password change (wrong current password)", true);
+                return BadRequest(new { Status = 400, Message = "Your current password is incorrect." });
+            }
+
+            await db.ExecuteAsync("UPDATE dbo.Admins SET PasswordHash = @h WHERE AdminId = @id",
+                new { h = BCrypt.Net.BCrypt.HashPassword(neu), id = AdminId });
+
+            await Audit(db, AdminId, null, "Settings", "Changed their password");
+            return Done(null, "Password changed.");
+        }
+
+        // ---------- audit logs + online admins ----------
+        [HttpGet("audit-logs")]
+        public async Task<IActionResult> AuditLogs([FromQuery] int limit = 200)
+        {
+            limit = Math.Clamp(limit, 1, 500);
+            using var db = Db();
+
+            var logs = await db.QueryAsync(@"
+                SELECT TOP (@limit) AuditId, UserName, Category, Details, IpAddress, IsFailed, CreatedAt
+                FROM dbo.AuditLogs ORDER BY CreatedAt DESC, AuditId DESC", new { limit });
+
+            var online = (await db.QueryAsync(@"
+                SELECT AdminId, FullName, ProfilePicturePath, LastSeenAt
+                FROM dbo.Admins
+                WHERE IsActive = 1 AND LastSeenAt >= DATEADD(MINUTE, -5, GETDATE())
+                ORDER BY LastSeenAt DESC")).ToList();
+
+            var stats = await db.QueryFirstAsync(@"
+                SELECT (SELECT COUNT(*) FROM dbo.AuditLogs WHERE IsFailed = 0 AND CreatedAt >= CAST(GETDATE() AS DATE)) AS ActionsToday,
+                       (SELECT COUNT(*) FROM dbo.AuditLogs WHERE IsFailed = 1 AND Category = 'Login' AND CreatedAt >= CAST(GETDATE() AS DATE)) AS FailedLogins");
+
+            return Done(new
+            {
+                logs,
+                online,
+                stats = new { onlineNow = online.Count, actionsToday = (int)stats.ActionsToday, failedLogins = (int)stats.FailedLogins }
+            });
+        }
+
         // ---------- dashboard stats ----------
+        // counts complaints that are In Progress too
         [HttpGet("stats")]
         public async Task<IActionResult> Stats()
         {
@@ -89,6 +280,7 @@ namespace BarangayReportingAPI.Controllers
                 SELECT (SELECT COUNT(*) FROM dbo.Complaints)                                   AS Total,
                        (SELECT COUNT(*) FROM dbo.Complaints WHERE Status = 'Resolved')         AS Resolved,
                        (SELECT COUNT(*) FROM dbo.Complaints WHERE Status = 'Pending')          AS Pending,
+                       (SELECT COUNT(*) FROM dbo.Complaints WHERE Status = 'In Progress')      AS InProgress,
                        (SELECT COUNT(*) FROM dbo.Users WHERE VerificationStatus = 'Approved' AND IsDeleted = 0) AS RegisteredUsers");
             var week = await db.QueryAsync(@"
                 SELECT CAST(CreatedAt AS DATE) AS Day, COUNT(*) AS Count FROM dbo.Complaints
@@ -104,7 +296,7 @@ namespace BarangayReportingAPI.Controllers
             return Done(new { counts, week, recent, newest });
         }
 
-        // ---------- complaints (with email) + resolve ----------
+        // ---------- complaints (with email) + status ----------
         [HttpGet("complaints")]
         public async Task<IActionResult> Complaints()
         {
@@ -117,10 +309,11 @@ namespace BarangayReportingAPI.Controllers
             return Done(rows);
         }
 
+        // Pending, In Progress or Resolved
         [HttpPut("complaints/{id}/status")]
         public async Task<IActionResult> SetStatus(int id, [FromBody] StatusRequest req)
         {
-            if (req.Status != "Resolved" && req.Status != "Pending")
+            if (!AllowedStatuses.Contains(req.Status))
                 return BadRequest(new { Status = 400, Message = "Invalid status." });
 
             using var db = Db();
@@ -134,13 +327,25 @@ namespace BarangayReportingAPI.Controllers
             if (owner == null)
                 return NotFound(new { Status = 404, Message = "Complaint not found." });
 
+            // nothing to change, so no duplicate notification
+            if (owner.Status == req.Status)
+                return Done(null, "Status unchanged.");
+
+            // the message the resident sees in their notifications
+            var note = req.Status == "In Progress"
+                ? "The barangay is now working on your complaint."
+                : "Your complaint was marked as " + req.Status + ".";
+
             await db.ExecuteAsync(@"
                 UPDATE dbo.Complaints
                 SET Status = @s, ResolvedAt = CASE WHEN @s = 'Resolved' THEN GETDATE() ELSE NULL END
                 WHERE ComplaintId = @id;
                 INSERT INTO dbo.Notifications (UserId, ComplaintId, Message)
-                SELECT UserId, ComplaintId, N'Your complaint was marked as ' + @s + N'.'
-                FROM dbo.Complaints WHERE ComplaintId = @id;", new { s = req.Status, id });
+                SELECT UserId, ComplaintId, @note
+                FROM dbo.Complaints WHERE ComplaintId = @id;", new { s = req.Status, id, note });
+
+            await Audit(db, AdminId, null, "Complaint",
+                $"Marked complaint #{id} from {owner.FullName} as {req.Status}");
 
             // email only when it changes to Resolved (no duplicate emails)
             if (req.Status == "Resolved" && owner.Status != "Resolved" && !string.IsNullOrWhiteSpace(owner.Email))
@@ -178,7 +383,7 @@ namespace BarangayReportingAPI.Controllers
             return Done(rows);
         }
 
-        // UPDATED: sends an email to the resident when the account is approved or rejected
+        // sends an email to the resident when the account is approved or rejected
         [HttpPost("verify/{id}")]
         public async Task<IActionResult> Verify(int id, [FromBody] VerifyRequest req)
         {
@@ -195,6 +400,8 @@ namespace BarangayReportingAPI.Controllers
 
             await db.ExecuteAsync(@"UPDATE dbo.Users SET VerificationStatus = @s, IsActive = @a WHERE UserId = @id",
                 new { s = newStatus, a = req.Approve, id });
+
+            await Audit(db, AdminId, null, "Resident", $"{newStatus} the account of {user.FullName}");
 
             // email only when the status actually changes (no duplicate emails)
             if (user.VerificationStatus != newStatus && !string.IsNullOrWhiteSpace(user.Email))
@@ -262,6 +469,9 @@ namespace BarangayReportingAPI.Controllers
                     BanUntil = CASE WHEN @days > 0 THEN DATEADD(DAY, @days, GETDATE()) ELSE NULL END,
                     BanReason = @reason
                 WHERE UserId = @id", new { id, days = req.Days ?? 0, reason = string.IsNullOrWhiteSpace(req.Reason) ? null : req.Reason });
+
+            var length = (req.Days ?? 0) > 0 ? $"{req.Days} day(s)" : "permanently";
+            await Audit(db, AdminId, null, "Resident", $"Banned {await UserNameOf(db, id)} ({length})");
             return Done(null, "User banned.");
         }
 
@@ -270,6 +480,7 @@ namespace BarangayReportingAPI.Controllers
         {
             using var db = Db();
             await db.ExecuteAsync("UPDATE dbo.Users SET IsBanned = 0, BanUntil = NULL, BanReason = NULL WHERE UserId = @id", new { id });
+            await Audit(db, AdminId, null, "Resident", $"Unbanned {await UserNameOf(db, id)}");
             return Done(null, "User unbanned.");
         }
 
@@ -278,6 +489,7 @@ namespace BarangayReportingAPI.Controllers
         {
             using var db = Db();
             await db.ExecuteAsync("UPDATE dbo.Users SET IsDeleted = 1, DeletedAt = GETDATE() WHERE UserId = @id", new { id });
+            await Audit(db, AdminId, null, "Resident", $"Deleted the account of {await UserNameOf(db, id)}");
             return Done(null, "Account deleted.");
         }
 
@@ -286,7 +498,20 @@ namespace BarangayReportingAPI.Controllers
         {
             using var db = Db();
             await db.ExecuteAsync("UPDATE dbo.Users SET IsDeleted = 0, DeletedAt = NULL WHERE UserId = @id", new { id });
+            await Audit(db, AdminId, null, "Resident", $"Restored the account of {await UserNameOf(db, id)}");
             return Done(null, "Account restored.");
         }
+    }
+
+    // request bodies for the Settings page (named with "Admin" so they don't clash with ProfileController's classes)
+    public class AdminUpdateProfileRequest
+    {
+        public string? FullName { get; set; }
+    }
+
+    public class AdminChangePasswordRequest
+    {
+        public string? CurrentPassword { get; set; }
+        public string? NewPassword { get; set; }
     }
 }

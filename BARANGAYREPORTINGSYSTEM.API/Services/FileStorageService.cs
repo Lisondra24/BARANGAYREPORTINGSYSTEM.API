@@ -77,5 +77,29 @@
 
             return Path.Combine("uploads", "announcements", adminId.ToString(), fileName).Replace("\\", "/");
         }
+
+        public async Task<string> SaveAdminPhotoAsync(IFormFile file, int adminId)
+        {
+            if (file == null || file.Length == 0)
+                throw new ArgumentException("No file was uploaded.");
+
+            string ext = file.ContentType switch
+            {
+                "image/png" => ".png",
+                "image/webp" => ".webp",
+                _ => ".jpg"
+            };
+
+            string folder = Path.Combine(_env.WebRootPath, "uploads", "profiles", "admin_" + adminId);
+            Directory.CreateDirectory(folder);
+
+            string fileName = Guid.NewGuid() + ext;
+            using (var stream = new FileStream(Path.Combine(folder, fileName), FileMode.Create))
+            {
+                await file.CopyToAsync(stream);
+            }
+
+            return $"uploads/profiles/admin_{adminId}/{fileName}";
+        }
     }
 }

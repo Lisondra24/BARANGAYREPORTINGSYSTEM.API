@@ -24,6 +24,7 @@ namespace BARANGAYREPORTINGSYSTEM.API
             builder.Services.AddScoped<ILoginRepository, LoginClass>();
             builder.Services.AddScoped<IFileStorageService, FileStorageService>();
             builder.Services.AddScoped<IComplaintRepository, ComplaintClass>();
+            builder.Services.AddScoped<IPasswordResetRepository, PasswordResetClass>();   // NEW
 
             // CORS (needed if Flutter runs in Chrome / web)
             builder.Services.AddCors(options =>

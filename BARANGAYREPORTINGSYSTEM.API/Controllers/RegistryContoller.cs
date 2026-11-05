@@ -84,6 +84,82 @@ namespace BarangayReportingAPI.Controllers
             }
         }
 
+        // NEW: edit a resident in the registry
+        [HttpPut("{id:int}")]
+        public async Task<IActionResult> UpdateResident(int id, [FromBody] AddResidentRequest req)
+        {
+            try
+            {
+                var name = string.Join(' ', (req.FullName ?? "")
+                    .Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+
+                if (name.Length < 3)
+                    return BadRequest(new { status = 400, message = "Enter the resident's full name." });
+                if (string.IsNullOrWhiteSpace(req.Gender))
+                    return BadRequest(new { status = 400, message = "Select a gender." });
+                if (req.BirthYear < 1900 || req.BirthYear > DateTime.Now.Year)
+                    return BadRequest(new { status = 400, message = "Enter a valid birth year." });
+
+                using var conn = new SqlConnection(_connStr);
+
+                var found = await conn.ExecuteScalarAsync<int>(
+                    "SELECT COUNT(1) FROM dbo.Residents WHERE ResidentId = @id", new { id });
+                if (found == 0)
+                    return NotFound(new { status = 404, message = "Resident not found." });
+
+                var purokOk = await conn.ExecuteScalarAsync<int>(
+                    "SELECT COUNT(1) FROM dbo.Purok WHERE PurokId = @PurokId", new { req.PurokId });
+                if (purokOk == 0)
+                    return BadRequest(new { status = 400, message = "Select a valid purok." });
+
+                // another resident with the same name and purok?
+                var duplicate = await conn.ExecuteScalarAsync<int>(
+                    @"SELECT COUNT(1) FROM dbo.Residents
+                      WHERE FullName = @name AND PurokId = @PurokId AND ResidentId <> @id",
+                    new { name, req.PurokId, id });
+                if (duplicate > 0)
+                    return Conflict(new { status = 409, message = "Another resident with this name is already in this purok." });
+
+                await conn.ExecuteAsync(
+                    @"UPDATE dbo.Residents
+                      SET FullName = @name, PurokId = @PurokId, Gender = @Gender, BirthYear = @BirthYear
+                      WHERE ResidentId = @id",
+                    new { name, req.PurokId, Gender = req.Gender!.Trim(), req.BirthYear, id });
+
+                return Ok(new { status = 200, message = "Resident updated.", data = new { id, fullName = name } });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { status = 500, message = ex.Message });
+            }
+        }
+
+        // NEW: delete a resident from the registry
+        [HttpDelete("{id:int}")]
+        public async Task<IActionResult> DeleteResident(int id)
+        {
+            try
+            {
+                using var conn = new SqlConnection(_connStr);
+
+                var rows = await conn.ExecuteAsync(
+                    "DELETE FROM dbo.Residents WHERE ResidentId = @id", new { id });
+                if (rows == 0)
+                    return NotFound(new { status = 404, message = "Resident not found." });
+
+                return Ok(new { status = 200, message = "Resident deleted." });
+            }
+            catch (SqlException ex) when (ex.Number == 547)
+            {
+                // foreign key: some other table still points at this resident
+                return Conflict(new { status = 409, message = "This resident is linked to other records and cannot be deleted." });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { status = 500, message = ex.Message });
+            }
+        }
+
         // Streams a private ID photo (front | back | selfie) to the admin.
         [HttpGet("id-image/{userId:int}/{type}")]
         public async Task<IActionResult> GetIdImage(int userId, string type)
