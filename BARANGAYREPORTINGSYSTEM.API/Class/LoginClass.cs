@@ -17,12 +17,31 @@ namespace BarangayReportingAPI.Class
         private const int SessionTimeoutMinutes = 30;
 
         private readonly IConfiguration _configuration;
+        private readonly IHttpContextAccessor _http;
         private readonly SqlConnection conn;
 
-        public LoginClass(IConfiguration config)
+        public LoginClass(IConfiguration config, IHttpContextAccessor http)
         {
             _configuration = config;
+            _http = http;
             conn = new SqlConnection(config["ConnectionStrings:BarangayReportingDb"]);
+        }
+
+        // Residents have no AdminId, so their rows are saved with AdminId = NULL and the resident's name.
+        // Never throws, so a logging problem can't break the login.
+        private async Task Audit(string? userName, string details, bool failed = false)
+        {
+            try
+            {
+                if (details.Length > 500) details = details.Substring(0, 500);
+                if (userName != null && userName.Length > 150) userName = userName.Substring(0, 150);
+                var ip = _http.HttpContext?.Connection.RemoteIpAddress?.ToString();
+                await conn.ExecuteAsync(@"
+                    INSERT INTO dbo.AuditLogs (AdminId, UserName, Category, Details, IpAddress, IsFailed)
+                    VALUES (NULL, @userName, 'Login', @details, @ip, @failed)",
+                    new { userName, details, ip, failed });
+            }
+            catch { }
         }
 
         public async Task<ServiceResponse<object>> GetLogin(string emailOrUsername, string password,
@@ -39,6 +58,7 @@ namespace BarangayReportingAPI.Class
 
                 if (result == null || !BCrypt.Net.BCrypt.Verify(password, result.PasswordHash))
                 {
+                    await Audit(result?.FullName ?? emailOrUsername, "Failed sign-in attempt (mobile app)", true);
                     service.Status = 400;
                     service.Message = "Invalid Email/Username or Password";
                     return service;
@@ -76,6 +96,7 @@ namespace BarangayReportingAPI.Class
                 }
 
                 // ---- one device per account ----
+                var dev = string.IsNullOrWhiteSpace(deviceName) ? "Unknown device" : deviceName;
                 string? sid = null;
                 if (!string.IsNullOrWhiteSpace(deviceId))
                 {
@@ -87,6 +108,7 @@ namespace BarangayReportingAPI.Class
 
                     if (existing != null && existing.IsActive && existing.DeviceId != deviceId)
                     {
+                        await Audit(result.FullName, $"Blocked sign-in on \"{dev}\": already logged in on \"{existing.DeviceName}\"", true);
                         service.Status = 409;
                         service.Message = $"This account is already logged in on \"{existing.DeviceName}\". Log out there first.";
                         return service;
@@ -104,12 +126,13 @@ namespace BarangayReportingAPI.Class
                         {
                             UserId = result.UserId,
                             DeviceId = deviceId,
-                            DeviceName = string.IsNullOrWhiteSpace(deviceName) ? "Unknown device" : deviceName,
+                            DeviceName = dev,
                             Sid = sid
                         });
                 }
 
                 await conn.ExecuteAsync("UPDATE dbo.Users SET LastLoginAt = GETDATE() WHERE UserId = @Id", new { Id = result.UserId });
+                await Audit(result.FullName, string.IsNullOrWhiteSpace(deviceId) ? "Signed in (mobile app)" : $"Signed in on {dev}");
 
                 service.Status = 200;
                 service.Data = new { result.UserId, result.FullName, result.PurokId, result.PurokName, result.Email, result.Username, result.VerificationStatus };
@@ -134,9 +157,16 @@ namespace BarangayReportingAPI.Class
 
         public async Task Logout(int userId, string sid)
         {
+            var info = await conn.QueryFirstOrDefaultAsync(@"
+                SELECT u.FullName, s.DeviceName
+                FROM dbo.UserSessions s JOIN dbo.Users u ON u.UserId = s.UserId
+                WHERE s.UserId = @userId AND s.SessionToken = @sid", new { userId, sid });
+
             await conn.ExecuteAsync(
                 "DELETE FROM dbo.UserSessions WHERE UserId = @userId AND SessionToken = @sid",
                 new { userId, sid });
+
+            if (info != null) await Audit((string)info.FullName, $"Signed out on {(string)info.DeviceName}");
         }
 
         private string GenerateToken(UserLoginModel user, string? sid = null)

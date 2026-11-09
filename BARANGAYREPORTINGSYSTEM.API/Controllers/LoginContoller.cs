@@ -10,9 +10,9 @@ namespace BarangayReportingAPI.Controllers
     [Route("api/[controller]")]
     public class LoginController : ControllerBase
     {
-        // false = a login without device info still works and the one-device check is skipped.
-        // Set to true once every phone runs the new app build that sends deviceId/deviceName.
-        private const bool RequireDeviceId = false;
+        // true = every login must send deviceId, so the one-device lock can't be skipped.
+        // Make sure every phone runs the current app build before leaving this on.
+        private const bool RequireDeviceId = true;
 
         private readonly ILoginRepository _loginRepository;
 

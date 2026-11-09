@@ -35,6 +35,9 @@ namespace BarangayReportingAPI.Controllers
         // every status a complaint can have (Pending -> In Progress -> Resolved)
         private static readonly string[] AllowedStatuses = { "Pending", "In Progress", "Resolved" };
 
+        // No activity for this many minutes = the old admin session counts as dead
+        private const int SessionTimeoutMinutes = 5;
+
         private SqlConnection Db() => new SqlConnection(_cfg["ConnectionStrings:BarangayReportingDb"]);
         private IActionResult Done(object? data = null, string msg = "Success") => Ok(new { Status = 200, Message = msg, Data = data });
 
@@ -82,7 +85,7 @@ namespace BarangayReportingAPI.Controllers
         private static async Task<string> UserNameOf(SqlConnection db, int id) =>
             await db.QueryFirstOrDefaultAsync<string>("SELECT FullName FROM dbo.Users WHERE UserId = @id", new { id }) ?? ("user #" + id);
 
-        // ---------- admin login ----------
+        // ---------- admin login (one device per account) ----------
         [AllowAnonymous]
         [HttpPost("login")]
         public async Task<IActionResult> Login([FromBody] LoginRequestModel req)
@@ -98,8 +101,43 @@ namespace BarangayReportingAPI.Controllers
                 return BadRequest(new { Status = 400, Message = "Invalid Email/Username or Password" });
             }
 
+            if (string.IsNullOrWhiteSpace(req.DeviceId))
+                return BadRequest(new { Status = 400, Message = "Device information is required." });
+
+            var deviceId = req.DeviceId.Trim();
+            var deviceName = string.IsNullOrWhiteSpace(req.DeviceName) ? "Unknown device" : req.DeviceName.Trim();
+            if (deviceName.Length > 150) deviceName = deviceName.Substring(0, 150);
+
+            // ---- one device per admin account ----
+            var existing = await db.QueryFirstOrDefaultAsync<AdminSessionRow>(@"
+                SELECT DeviceId, DeviceName,
+                       CAST(CASE WHEN DATEDIFF(MINUTE, LastActiveAt, GETDATE()) < @mins THEN 1 ELSE 0 END AS BIT) AS IsActive
+                FROM dbo.AdminSessions WHERE AdminId = @id",
+                new { id = a.AdminId, mins = SessionTimeoutMinutes });
+
+            if (existing != null && existing.IsActive && existing.DeviceId != deviceId)
+            {
+                await Audit(db, a.AdminId, null, "Login",
+                    $"Blocked sign-in on \"{deviceName}\": already logged in on \"{existing.DeviceName}\"", true);
+                return StatusCode(409, new
+                {
+                    Status = 409,
+                    Message = $"This account is already logged in on \"{existing.DeviceName}\". Log out there first."
+                });
+            }
+
+            var sid = Guid.NewGuid().ToString("N");
+            await db.ExecuteAsync(@"
+                MERGE dbo.AdminSessions AS t
+                USING (SELECT @AdminId AS AdminId) AS s ON t.AdminId = s.AdminId
+                WHEN MATCHED THEN UPDATE SET DeviceId = @DeviceId, DeviceName = @DeviceName,
+                                             SessionToken = @Sid, CreatedAt = GETDATE(), LastActiveAt = GETDATE()
+                WHEN NOT MATCHED THEN INSERT (AdminId, DeviceId, DeviceName, SessionToken)
+                                      VALUES (@AdminId, @DeviceId, @DeviceName, @Sid);",
+                new { AdminId = a.AdminId, DeviceId = deviceId, DeviceName = deviceName, Sid = sid });
+
             await db.ExecuteAsync("UPDATE dbo.Admins SET LastSeenAt = GETDATE() WHERE AdminId = @id", new { id = a.AdminId });
-            await Audit(db, a.AdminId, null, "Login", "Signed in");
+            await Audit(db, a.AdminId, null, "Login", $"Signed in on {deviceName}");
 
             var jwt = _cfg.GetSection("JwtSettings");
             var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwt["SecretKey"]!));
@@ -107,7 +145,8 @@ namespace BarangayReportingAPI.Controllers
                 new[] {
                     new Claim(JwtRegisteredClaimNames.Sub, a.AdminId.ToString()),
                     new Claim("fullName", a.FullName),
-                    new Claim("role", "Admin")
+                    new Claim("role", "Admin"),
+                    new Claim("sid", sid)
                 },
                 expires: DateTime.Now.AddMinutes(Convert.ToDouble(jwt["ExpiryMinutes"])),
                 signingCredentials: new SigningCredentials(key, SecurityAlgorithms.HmacSha256));
@@ -143,6 +182,24 @@ namespace BarangayReportingAPI.Controllers
             using var db = Db();
             await db.ExecuteAsync("UPDATE dbo.Admins SET LastSeenAt = GETDATE() WHERE AdminId = @id", new { id = AdminId });
             return Done();
+        }
+
+        // frees the device lock and removes the admin from the online list
+        [HttpPost("logout")]
+        public async Task<IActionResult> Logout()
+        {
+            using var db = Db();
+            var sid = User.FindFirst("sid")?.Value ?? "";
+            var dev = await db.QueryFirstOrDefaultAsync<string>(
+                "SELECT DeviceName FROM dbo.AdminSessions WHERE AdminId = @id AND SessionToken = @sid",
+                new { id = AdminId, sid });
+
+            await db.ExecuteAsync("DELETE FROM dbo.AdminSessions WHERE AdminId = @id AND SessionToken = @sid",
+                new { id = AdminId, sid });
+            await db.ExecuteAsync("UPDATE dbo.Admins SET LastSeenAt = NULL WHERE AdminId = @id", new { id = AdminId });
+
+            await Audit(db, AdminId, null, "Login", dev == null ? "Signed out" : $"Signed out on {dev}");
+            return Done(null, "Signed out.");
         }
 
         [HttpGet("account/me")]
@@ -241,7 +298,7 @@ namespace BarangayReportingAPI.Controllers
             return Done(null, "Password changed.");
         }
 
-        // ---------- audit logs + online admins ----------
+        // ---------- audit logs + online now (admins and residents) ----------
         [HttpGet("audit-logs")]
         public async Task<IActionResult> AuditLogs([FromQuery] int limit = 200)
         {
@@ -252,11 +309,18 @@ namespace BarangayReportingAPI.Controllers
                 SELECT TOP (@limit) AuditId, UserName, Category, Details, IpAddress, IsFailed, CreatedAt
                 FROM dbo.AuditLogs ORDER BY CreatedAt DESC, AuditId DESC", new { limit });
 
+            // active in the last 5 minutes: admins (AdminSessions) + residents on the mobile app (UserSessions)
             var online = (await db.QueryAsync(@"
-                SELECT AdminId, FullName, ProfilePicturePath, LastSeenAt
-                FROM dbo.Admins
-                WHERE IsActive = 1 AND LastSeenAt >= DATEADD(MINUTE, -5, GETDATE())
-                ORDER BY LastSeenAt DESC")).ToList();
+                SELECT a.AdminId AS Id, a.FullName, a.ProfilePicturePath, s.LastActiveAt AS LastSeenAt,
+                       s.DeviceName, 'Administrator' AS Role
+                FROM dbo.AdminSessions s JOIN dbo.Admins a ON a.AdminId = s.AdminId
+                WHERE a.IsActive = 1 AND s.LastActiveAt >= DATEADD(MINUTE, -@mins, GETDATE())
+                UNION ALL
+                SELECT u.UserId, u.FullName, u.ProfilePicturePath, s.LastActiveAt,
+                       s.DeviceName, 'Resident'
+                FROM dbo.UserSessions s JOIN dbo.Users u ON u.UserId = s.UserId
+                WHERE u.IsDeleted = 0 AND s.LastActiveAt >= DATEADD(MINUTE, -@mins, GETDATE())
+                ORDER BY LastSeenAt DESC", new { mins = 5 })).ToList();
 
             var stats = await db.QueryFirstAsync(@"
                 SELECT (SELECT COUNT(*) FROM dbo.AuditLogs WHERE IsFailed = 0 AND CreatedAt >= CAST(GETDATE() AS DATE)) AS ActionsToday,
@@ -513,5 +577,13 @@ namespace BarangayReportingAPI.Controllers
     {
         public string? CurrentPassword { get; set; }
         public string? NewPassword { get; set; }
+    }
+
+    // the admin's current device session (one row per admin)
+    public class AdminSessionRow
+    {
+        public string DeviceId { get; set; } = string.Empty;
+        public string DeviceName { get; set; } = string.Empty;
+        public bool IsActive { get; set; }
     }
 }

@@ -3,8 +3,10 @@ using BarangayReportingAPI.IRepository;
 using BarangayReportingAPI.Services;
 using BARANGAYREPORTINGSYSTEM.API.Models;
 using BARANGAYREPORTINGSYSTEM.API.Services;
+using Dapper;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.IdentityModel.Tokens;
+using System.Data.SqlClient;
 using System.Text;
 
 namespace BARANGAYREPORTINGSYSTEM.API
@@ -17,6 +19,7 @@ namespace BARANGAYREPORTINGSYSTEM.API
 
             // Add services to the container.
             builder.Services.Configure<EmailSettings>(builder.Configuration.GetSection("EmailSettings"));
+            builder.Services.AddHttpContextAccessor();   // NEW: lets LoginClass read the client IP for the audit log
             builder.Services.AddScoped<IEmailService, EmailService>();
             builder.Services.AddScoped<IChatbotFaqRepository, ChatbotFaqClass>();
             builder.Services.AddScoped<IAnnouncementRepository, AnnouncementClass>();
@@ -85,6 +88,30 @@ namespace BARANGAYREPORTINGSYSTEM.API
                         IssuerSigningKey = new SymmetricSecurityKey(
                             Encoding.UTF8.GetBytes(jwtSettings["SecretKey"]!)),
                         RoleClaimType = "role"
+                    };
+
+                    // NEW: an admin token only works while its session row exists.
+                    // If another device logs in, or the admin logs out, the old token stops working.
+                    // Every admin request also counts as activity (LastActiveAt).
+                    options.Events = new JwtBearerEvents
+                    {
+                        OnTokenValidated = async ctx =>
+                        {
+                            var p = ctx.Principal;
+                            if (p?.FindFirst("role")?.Value != "Admin") return;
+
+                            var sid = p.FindFirst("sid")?.Value;
+                            var ok = false;
+                            if (!string.IsNullOrEmpty(sid) && int.TryParse(p.FindFirst("sub")?.Value, out var adminId))
+                            {
+                                var cfg = ctx.HttpContext.RequestServices.GetRequiredService<IConfiguration>();
+                                using var db = new SqlConnection(cfg["ConnectionStrings:BarangayReportingDb"]);
+                                ok = await db.ExecuteAsync(
+                                    "UPDATE dbo.AdminSessions SET LastActiveAt = GETDATE() WHERE AdminId = @adminId AND SessionToken = @sid",
+                                    new { adminId, sid }) > 0;
+                            }
+                            if (!ok) ctx.Fail("Session ended.");
+                        }
                     };
                 });
             builder.Services.AddAuthorization();
