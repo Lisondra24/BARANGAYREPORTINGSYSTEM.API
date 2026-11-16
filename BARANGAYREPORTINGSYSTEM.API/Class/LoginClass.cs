@@ -16,6 +16,10 @@ namespace BarangayReportingAPI.Class
         // No heartbeat for this many minutes = the old session counts as dead
         private const int SessionTimeoutMinutes = 30;
 
+        // Lockout: 5 wrong passwords = login locked for 15 minutes
+        private const int MaxFailedLogins = 5;   // wrong passwords allowed
+        private const int LockMinutes = 15;      // how long the lock lasts
+
         private readonly IConfiguration _configuration;
         private readonly IHttpContextAccessor _http;
         private readonly SqlConnection conn;
@@ -25,6 +29,27 @@ namespace BarangayReportingAPI.Class
             _configuration = config;
             _http = http;
             conn = new SqlConnection(config["ConnectionStrings:BarangayReportingDb"]);
+        }
+
+        private class LockInfo
+        {
+            public int Cnt { get; set; }
+            public int? SecondsSinceLast { get; set; }
+        }
+
+        // 0 = not locked, otherwise the minutes left
+        private async Task<int> LockMinutesLeft(string key)
+        {
+            var info = await conn.QueryFirstAsync<LockInfo>(@"
+                SELECT COUNT(*) AS Cnt,
+                       DATEDIFF(SECOND, MAX(AttemptedAt), GETDATE()) AS SecondsSinceLast
+                FROM dbo.LoginAttempts
+                WHERE Identifier = @key AND AttemptedAt > DATEADD(MINUTE, -@win, GETDATE())",
+                new { key, win = LockMinutes });
+
+            if (info.Cnt < MaxFailedLogins || info.SecondsSinceLast == null) return 0;
+            var left = LockMinutes * 60 - info.SecondsSinceLast.Value;
+            return left <= 0 ? 0 : (int)Math.Ceiling(left / 60.0);
         }
 
         // Residents have no AdminId, so their rows are saved with AdminId = NULL and the resident's name.
@@ -50,6 +75,19 @@ namespace BarangayReportingAPI.Class
             ServiceResponse<object> service = new ServiceResponse<object>();
             try
             {
+                // what the user typed, same key for upper/lower case
+                var key = (emailOrUsername ?? string.Empty).Trim().ToLowerInvariant();
+                if (key.Length > 150) key = key.Substring(0, 150);
+
+                // Locked? Stop here, before even checking the password.
+                var minsLeft = await LockMinutesLeft(key);
+                if (minsLeft > 0)
+                {
+                    service.Status = 429;
+                    service.Message = $"Too many failed attempts. Try again in {minsLeft} minute{(minsLeft == 1 ? "" : "s")}.";
+                    return service;
+                }
+
                 var param = new DynamicParameters();
                 param.Add("@EmailOrUsername", emailOrUsername);
 
@@ -59,10 +97,38 @@ namespace BarangayReportingAPI.Class
                 if (result == null || !BCrypt.Net.BCrypt.Verify(password, result.PasswordHash))
                 {
                     await Audit(result?.FullName ?? emailOrUsername, "Failed sign-in attempt (mobile app)", true);
+
+                    // remember this wrong try
+                    await conn.ExecuteAsync(
+                        "INSERT INTO dbo.LoginAttempts (Identifier, IpAddress) VALUES (@key, @ip)",
+                        new { key, ip = _http.HttpContext?.Connection.RemoteIpAddress?.ToString() });
+
+                    var used = await conn.ExecuteScalarAsync<int>(@"
+                        SELECT COUNT(*) FROM dbo.LoginAttempts
+                        WHERE Identifier = @key AND AttemptedAt > DATEADD(MINUTE, -@win, GETDATE())",
+                        new { key, win = LockMinutes });
+                    var left = MaxFailedLogins - used;
+
+                    if (left <= 0)
+                    {
+                        await Audit(result?.FullName ?? emailOrUsername,
+                            $"Login locked for {LockMinutes} minutes after {MaxFailedLogins} failed sign-ins", true);
+                        service.Status = 429;
+                        service.Message = $"Too many failed attempts. Try again in {LockMinutes} minutes.";
+                        return service;
+                    }
+
                     service.Status = 400;
-                    service.Message = "Invalid Email/Username or Password";
+                    service.Message = left <= 2
+                        ? $"Invalid Email/Username or Password. {left} attempt{(left == 1 ? "" : "s")} left."
+                        : "Invalid Email/Username or Password";
                     return service;
                 }
+
+                // correct password: forget the wrong tries (and old rows)
+                await conn.ExecuteAsync(
+                    "DELETE FROM dbo.LoginAttempts WHERE Identifier = @key OR AttemptedAt < DATEADD(DAY, -1, GETDATE())",
+                    new { key });
 
                 if (result.VerificationStatus == "Pending")
                 {

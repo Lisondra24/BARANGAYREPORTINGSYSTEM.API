@@ -14,6 +14,10 @@ namespace BarangayReportingAPI.Model
         [EmailAddress]
         public string Email { get; set; } = string.Empty;
 
+        // NEW: given by /api/EmailVerification/verify-code
+        [Required]
+        public string EmailVerificationToken { get; set; } = string.Empty;
+
         [Required]
         [RegularExpression(@"^[A-Za-z0-9_.]{4,30}$",
             ErrorMessage = "Username must be 4-30 characters: letters, numbers, underscore or dot.")]
@@ -43,5 +47,16 @@ namespace BarangayReportingAPI.Model
     {
         public int PurokId { get; set; }
         public string PurokName { get; set; } = string.Empty;
+    }
+
+    public class SendEmailCodeRequest
+    {
+        public string Email { get; set; } = string.Empty;
+    }
+
+    public class VerifyEmailCodeRequest
+    {
+        public string Email { get; set; } = string.Empty;
+        public string Code { get; set; } = string.Empty;
     }
 }

@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using System.Data.SqlClient;
 using System.IdentityModel.Tokens.Jwt;
+using BarangayReportingAPI.Services;
 
 namespace BarangayReportingAPI.Controllers
 {
@@ -55,9 +56,9 @@ namespace BarangayReportingAPI.Controllers
         public async Task<IActionResult> Photo([FromForm] ProfilePhotoRequest request)
         {
             var photo = request.Photo;
-            var ext = Path.GetExtension(photo.FileName).ToLowerInvariant();
-            if (photo.Length == 0 || photo.Length > 5 * 1024 * 1024 || ext is not (".jpg" or ".jpeg" or ".png" or ".webp"))
-                return BadRequest(new { Status = 400, Message = "Use a JPG, PNG or WEBP under 5 MB." });
+            string ext;
+            try { ext = await ImageValidator.CheckAsync(photo, "photo"); }
+            catch (ArgumentException ex) { return BadRequest(new { Status = 400, Message = ex.Message }); }
 
             var folder = Path.Combine(_env.WebRootPath, "uploads", "profiles", Uid.ToString());
             Directory.CreateDirectory(folder);

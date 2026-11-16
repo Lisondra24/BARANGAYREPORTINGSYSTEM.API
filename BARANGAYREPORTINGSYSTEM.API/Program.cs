@@ -5,9 +5,11 @@ using BARANGAYREPORTINGSYSTEM.API.Models;
 using BARANGAYREPORTINGSYSTEM.API.Services;
 using Dapper;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.IdentityModel.Tokens;
 using System.Data.SqlClient;
 using System.Text;
+using System.Threading.RateLimiting;
 
 namespace BARANGAYREPORTINGSYSTEM.API
 {
@@ -27,7 +29,22 @@ namespace BARANGAYREPORTINGSYSTEM.API
             builder.Services.AddScoped<ILoginRepository, LoginClass>();
             builder.Services.AddScoped<IFileStorageService, FileStorageService>();
             builder.Services.AddScoped<IComplaintRepository, ComplaintClass>();
-            builder.Services.AddScoped<IPasswordResetRepository, PasswordResetClass>();   // NEW
+            builder.Services.AddScoped<IPasswordResetRepository, PasswordResetClass>();  
+            builder.Services.AddScoped<IEmailVerificationRepository, EmailVerificationClass>(); 
+
+            builder.Services.Configure<FormOptions>(o => o.MultipartBodyLengthLimit = 20 * 1024 * 1024);
+            builder.Services.AddRateLimiter(o =>
+            {
+                o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+                o.AddPolicy("auth", http => RateLimitPartition.GetFixedWindowLimiter(
+                    http.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                    _ => new FixedWindowRateLimiterOptions
+                    {
+                        PermitLimit = 10,
+                        Window = TimeSpan.FromMinutes(1),
+                        QueueLimit = 0
+                    }));
+            });
 
             // CORS (needed if Flutter runs in Chrome / web)
             builder.Services.AddCors(options =>

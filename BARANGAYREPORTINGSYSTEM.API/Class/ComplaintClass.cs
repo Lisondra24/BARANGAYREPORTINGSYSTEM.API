@@ -69,6 +69,12 @@ namespace BarangayReportingAPI.Class
                 };
                 service.Message = "Posted successfully.";
             }
+
+            catch (ArgumentException ex)
+            {
+                service.Status = 400;
+                service.Message = ex.Message;
+            }
             catch (Exception ex)
             {
                 service.Status = 500;

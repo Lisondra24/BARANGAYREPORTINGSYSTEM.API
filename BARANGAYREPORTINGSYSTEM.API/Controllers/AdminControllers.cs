@@ -263,7 +263,9 @@ namespace BarangayReportingAPI.Controllers
             var old = await db.QueryFirstOrDefaultAsync<string?>(
                 "SELECT ProfilePicturePath FROM dbo.Admins WHERE AdminId = @id", new { id = AdminId });
 
-            var path = await _files.SaveAdminPhotoAsync(photo, AdminId);
+            string path;
+            try { path = await _files.SaveAdminPhotoAsync(photo, AdminId); }
+            catch (ArgumentException ex) { return BadRequest(new { Status = 400, Message = ex.Message }); }
             await db.ExecuteAsync("UPDATE dbo.Admins SET ProfilePicturePath = @path WHERE AdminId = @id",
                 new { path, id = AdminId });
 
@@ -404,7 +406,7 @@ namespace BarangayReportingAPI.Controllers
             return Done(rows);
         }
 
-        // Pending, In Progress or Resolved
+        // Workflow: Pending -> In Progress -> Resolved (no skipping, no going back)
         [HttpPut("complaints/{id}/status")]
         public async Task<IActionResult> SetStatus(int id, [FromBody] StatusRequest req)
         {
@@ -415,9 +417,9 @@ namespace BarangayReportingAPI.Controllers
 
             // get the owner and the current status BEFORE updating
             var owner = await db.QueryFirstOrDefaultAsync<ComplaintOwner>(@"
-                SELECT u.FullName, u.Email, c.Status
-                FROM dbo.Complaints c JOIN dbo.Users u ON u.UserId = c.UserId
-                WHERE c.ComplaintId = @id", new { id });
+        SELECT u.FullName, u.Email, c.Status
+        FROM dbo.Complaints c JOIN dbo.Users u ON u.UserId = c.UserId
+        WHERE c.ComplaintId = @id", new { id });
 
             if (owner == null)
                 return NotFound(new { Status = 404, Message = "Complaint not found." });
@@ -426,24 +428,48 @@ namespace BarangayReportingAPI.Controllers
             if (owner.Status == req.Status)
                 return Done(null, "Status unchanged.");
 
+            // only these two moves are allowed
+            bool allowed =
+                (owner.Status == "Pending" && req.Status == "In Progress") ||
+                (owner.Status == "In Progress" && req.Status == "Resolved");
+
+            if (!allowed)
+            {
+                await Audit(db, AdminId, null, "Complaint",
+                    $"Blocked status change on complaint #{id}: {owner.Status} to {req.Status}", true);
+                return BadRequest(new
+                {
+                    Status = 400,
+                    Message = $"A complaint cannot go from {owner.Status} to {req.Status}. " +
+                              "It must follow Pending → In Progress → Resolved."
+                });
+            }
+
             // the message the resident sees in their notifications
             var note = req.Status == "In Progress"
                 ? "The barangay is now working on your complaint."
                 : "Your complaint was marked as " + req.Status + ".";
 
+            // "AND Status = @current" stops two admins changing the same complaint at the same time
+            var changed = await db.ExecuteAsync(@"
+        UPDATE dbo.Complaints
+        SET Status = @s, ResolvedAt = CASE WHEN @s = 'Resolved' THEN GETDATE() ELSE NULL END
+        WHERE ComplaintId = @id AND Status = @current",
+                new { s = req.Status, id, current = owner.Status });
+
+            if (changed == 0)
+                return Conflict(new { Status = 409, Message = "This complaint was just updated by someone else. Please reload." });
+
             await db.ExecuteAsync(@"
-                UPDATE dbo.Complaints
-                SET Status = @s, ResolvedAt = CASE WHEN @s = 'Resolved' THEN GETDATE() ELSE NULL END
-                WHERE ComplaintId = @id;
-                INSERT INTO dbo.Notifications (UserId, ComplaintId, Message)
-                SELECT UserId, ComplaintId, @note
-                FROM dbo.Complaints WHERE ComplaintId = @id;", new { s = req.Status, id, note });
+        INSERT INTO dbo.Notifications (UserId, ComplaintId, Message)
+        SELECT UserId, ComplaintId, @note
+        FROM dbo.Complaints WHERE ComplaintId = @id", new { id, note });
 
             await Audit(db, AdminId, null, "Complaint",
                 $"Marked complaint #{id} from {owner.FullName} as {req.Status}");
 
             // email only when it changes to Resolved (no duplicate emails)
-            if (req.Status == "Resolved" && owner.Status != "Resolved" && !string.IsNullOrWhiteSpace(owner.Email))
+            if (req.Status == "Resolved" && !string.IsNullOrWhiteSpace(owner.Email))
             {
                 var body = EmailTemplates.ComplaintResolved(owner.FullName, id);
 

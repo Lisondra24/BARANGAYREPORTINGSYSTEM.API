@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using BarangayReportingAPI.IRepository;
 using BarangayReportingAPI.Model;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace BarangayReportingAPI.Controllers
 {
@@ -22,6 +23,8 @@ namespace BarangayReportingAPI.Controllers
         }
 
         [HttpPost]
+        [HttpPost]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> Login([FromBody] LoginRequestModel request)
         {
             if (RequireDeviceId && string.IsNullOrWhiteSpace(request.DeviceId))
@@ -30,7 +33,9 @@ namespace BarangayReportingAPI.Controllers
             var result = await _loginRepository.GetLogin(
                 request.EmailOrUsername, request.Password, request.DeviceId, request.DeviceName);
             return StatusCode(result.Status, result);
+
         }
+
 
         [Authorize]
         [HttpPost("heartbeat")]

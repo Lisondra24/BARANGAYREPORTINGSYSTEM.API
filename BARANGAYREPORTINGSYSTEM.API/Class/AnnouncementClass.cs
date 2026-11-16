@@ -58,6 +58,11 @@ namespace BarangayReportingAPI.Class
                 service.Data = new { AnnouncementId = param.Get<int>("@NewAnnouncementId"), Caption = caption, Photos = savedPaths };
                 service.Message = "Announcement posted.";
             }
+            catch (ArgumentException ex)
+            {
+                service.Status = 400;
+                service.Message = ex.Message;
+            }
             catch (Exception ex)
             {
                 service.Status = 500;

@@ -2,7 +2,7 @@
 using BarangayReportingAPI.IRepository;
 using BarangayReportingAPI.Model;
 using BarangayReportingAPI.Services;
-using BARANGAYREPORTINGSYSTEM.API.Services;   // NEW: for IEmailService
+using BARANGAYREPORTINGSYSTEM.API.Services;
 
 namespace BarangayReportingAPI.Controllers
 {
@@ -12,15 +12,18 @@ namespace BarangayReportingAPI.Controllers
     {
         private readonly IRegisterRepository _registerRepository;
         private readonly IFileStorageService _fileStorage;
-        private readonly IEmailService _email;   // NEW
+        private readonly IEmailService _email;
+        private readonly IEmailVerificationRepository _emailVerification;   // NEW
 
         public RegisterController(IRegisterRepository registerRepository,
                                   IFileStorageService fileStorage,
-                                  IEmailService email)   // NEW
+                                  IEmailService email,
+                                  IEmailVerificationRepository emailVerification)   // NEW
         {
             _registerRepository = registerRepository;
             _fileStorage = fileStorage;
-            _email = email;   // NEW
+            _email = email;
+            _emailVerification = emailVerification;
         }
 
         [HttpGet("puroks")]
@@ -37,6 +40,14 @@ namespace BarangayReportingAPI.Controllers
             if (!ModelState.IsValid)
                 return BadRequest(new { Status = 400, Message = "Invalid input." });
 
+            // NEW: the email must be verified first (checked BEFORE any photo is saved)
+            if (!await _emailVerification.IsTokenValid(request.Email, request.EmailVerificationToken))
+                return StatusCode(403, new
+                {
+                    Status = 403,
+                    Message = "Your email is not verified, or the verification expired. Please verify your email again."
+                });
+
             string idFrontPath, idBackPath, liveSelfiePath;
             try
             {
@@ -51,9 +62,11 @@ namespace BarangayReportingAPI.Controllers
 
             var result = await _registerRepository.GetRegister(request, idFrontPath, idBackPath, liveSelfiePath);
 
-            // NEW: send the confirmation email only if registration succeeded
             if (result.Status == 200)
             {
+                // NEW: the token can only be used once
+                await _emailVerification.ConsumeToken(request.Email, request.EmailVerificationToken);
+
                 var sent = await _email.SendAsync(
                     request.Email,
                     "Registration received - Barangay Manguikay",
