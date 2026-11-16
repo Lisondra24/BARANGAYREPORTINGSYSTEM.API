@@ -6,6 +6,9 @@
 		<UserSecretsId>1dd46e8c-1cbf-4c58-9709-6fa841a6ba77</UserSecretsId>
 	</PropertyGroup>
 	<ItemGroup>
+	  <Compile Remove="Controllers\RegistryContoller.cs" />
+	</ItemGroup>
+	<ItemGroup>
 		<PackageReference Include="BCrypt.Net-Next" Version="4.2.0" />
 		<PackageReference Include="Dapper.Contrib" Version="2.0.78" />
 		<PackageReference Include="MailKit" Version="4.18.1" />

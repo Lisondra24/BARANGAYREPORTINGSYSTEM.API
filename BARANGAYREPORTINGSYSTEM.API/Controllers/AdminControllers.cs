@@ -216,6 +216,23 @@ namespace BarangayReportingAPI.Controllers
             return Done(a);
         }
 
+        // NEW: the device this admin is signed in on right now (shown in Settings > General)
+        [HttpGet("account/session")]
+        public async Task<IActionResult> MySession()
+        {
+            using var db = Db();
+            var sid = User.FindFirst("sid")?.Value ?? "";
+            var s = await db.QueryFirstOrDefaultAsync(@"
+                SELECT DeviceName, CreatedAt, LastActiveAt
+                FROM dbo.AdminSessions WHERE AdminId = @id AND SessionToken = @sid",
+                new { id = AdminId, sid });
+
+            if (s == null)
+                return NotFound(new { Status = 404, Message = "No active session found." });
+
+            return Done(s);
+        }
+
         [HttpPut("account/me")]
         public async Task<IActionResult> UpdateMe([FromBody] AdminUpdateProfileRequest req)
         {
@@ -358,6 +375,20 @@ namespace BarangayReportingAPI.Controllers
                 SELECT TOP 5 FullName, ProfilePicturePath, CreatedAt FROM dbo.Users
                 WHERE IsDeleted = 0 ORDER BY UserId DESC");
             return Done(new { counts, week, recent, newest });
+        }
+
+        // ---------- sidebar badges (red dots with a number) ----------
+        // residents  = accounts waiting for approval
+        // complaints = complaints still Pending
+        [HttpGet("badges")]
+        public async Task<IActionResult> Badges()
+        {
+            using var db = Db();
+            var b = await db.QueryFirstAsync(@"
+                SELECT (SELECT COUNT(*) FROM dbo.Users WHERE VerificationStatus = 'Pending' AND IsDeleted = 0) AS Residents,
+                       (SELECT COUNT(*) FROM dbo.Complaints WHERE Status = 'Pending')                          AS Complaints");
+
+            return Done(new { residents = (int)b.Residents, complaints = (int)b.Complaints });
         }
 
         // ---------- complaints (with email) + status ----------
