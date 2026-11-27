@@ -18,7 +18,7 @@ namespace BarangayReportingAPI.Controllers
             _announcementRepository = announcementRepository;
         }
 
-        // Residents can view announcements too, just not create/edit/delete.
+
         [Authorize]
         [HttpGet]
         public async Task<IActionResult> GetAnnouncements()
@@ -36,7 +36,7 @@ namespace BarangayReportingAPI.Controllers
             if (!int.TryParse(adminIdClaim, out int adminId))
                 return Unauthorized(new { Status = 401, Message = "Invalid or missing token." });
 
-            // Read every uploaded file directly, whatever name the client used
+        
             var photos = Request.Form.Files.ToList();
 
             var result = await _announcementRepository.CreateAnnouncement(adminId, request.Caption, photos);

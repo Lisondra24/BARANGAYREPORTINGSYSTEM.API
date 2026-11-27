@@ -19,9 +19,9 @@ namespace BARANGAYREPORTINGSYSTEM.API
         {
             var builder = WebApplication.CreateBuilder(args);
 
-            // Add services to the container.
+      
             builder.Services.Configure<EmailSettings>(builder.Configuration.GetSection("EmailSettings"));
-            builder.Services.AddHttpContextAccessor();   // NEW: lets LoginClass read the client IP for the audit log
+            builder.Services.AddHttpContextAccessor();  
             builder.Services.AddScoped<IEmailService, EmailService>();
             builder.Services.AddScoped<IChatbotFaqRepository, ChatbotFaqClass>();
             builder.Services.AddScoped<IAnnouncementRepository, AnnouncementClass>();
@@ -46,7 +46,7 @@ namespace BARANGAYREPORTINGSYSTEM.API
                     }));
             });
 
-            // CORS (needed if Flutter runs in Chrome / web)
+   
             builder.Services.AddCors(options =>
             {
                 options.AddPolicy("AllowAll", policy =>
@@ -57,7 +57,7 @@ namespace BARANGAYREPORTINGSYSTEM.API
                 });
             });
 
-            builder.Services.AddControllers();
+            builder.Services.AddControllers(o => o.Filters.Add<UserActivityFilter>());
             builder.Services.AddEndpointsApiExplorer();
 
             builder.Services.AddSwaggerGen(options =>
@@ -88,7 +88,7 @@ namespace BARANGAYREPORTINGSYSTEM.API
                 });
             });
 
-            // JWT authentication setup
+            // for jwt
             var jwtSettings = builder.Configuration.GetSection("JwtSettings");
             builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
                 .AddJwtBearer(options =>
@@ -107,9 +107,6 @@ namespace BARANGAYREPORTINGSYSTEM.API
                         RoleClaimType = "role"
                     };
 
-                    // NEW: an admin token only works while its session row exists.
-                    // If another device logs in, or the admin logs out, the old token stops working.
-                    // Every admin request also counts as activity (LastActiveAt).
                     options.Events = new JwtBearerEvents
                     {
                         OnTokenValidated = async ctx =>
@@ -141,7 +138,6 @@ namespace BARANGAYREPORTINGSYSTEM.API
                 app.UseSwaggerUI();
             }
 
-            // Only redirect to https outside Development, so plain http works from Flutter
             if (!app.Environment.IsDevelopment())
             {
                 app.UseHttpsRedirection();

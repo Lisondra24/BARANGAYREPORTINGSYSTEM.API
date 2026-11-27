@@ -1,11 +1,13 @@
 ﻿using BarangayReportingAPI.IRepository;
 using BarangayReportingAPI.Model;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace BarangayReportingAPI.Controllers
 {
     [ApiController]
     [Route("api/ForgotPassword")]
+    [EnableRateLimiting("auth")]   // max 10 requests per minute from one IP
     public class PasswordResetController : ControllerBase
     {
         private readonly IPasswordResetRepository _passwordResetRepository;

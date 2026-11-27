@@ -11,6 +11,7 @@ using System.Data.SqlClient;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
 using System.Text;
+using System.Security.Cryptography;
 
 namespace BarangayReportingAPI.Controllers
 {
@@ -289,31 +290,88 @@ namespace BarangayReportingAPI.Controllers
             return Done(null, "Profile photo removed.");
         }
 
-        [HttpPatch("account/password")]
-        public async Task<IActionResult> ChangePassword([FromBody] AdminChangePasswordRequest req)
+        // ---------- change password with an email code ----------
+        private class AdminContact { public string FullName { get; set; } = ""; public string? Email { get; set; } }
+        private class OtpRow { public string CodeHash { get; set; } = ""; public int Attempts { get; set; } public bool Valid { get; set; } }
+
+        private static string MaskEmail(string e)
         {
-            var cur = req.CurrentPassword ?? "";
+            var at = e.IndexOf('@');
+            if (at < 2) return e;
+            return e[0] + new string('*', Math.Min(at - 2, 6)) + e[(at - 1)..];
+        }
+
+        [HttpPost("account/password/send-code")]
+        public async Task<IActionResult> SendPasswordCode()
+        {
+            using var db = Db();
+            var a = await db.QueryFirstOrDefaultAsync<AdminContact>(
+                "SELECT FullName, Email FROM dbo.Admins WHERE AdminId = @id", new { id = AdminId });
+            if (a == null || string.IsNullOrWhiteSpace(a.Email))
+                return BadRequest(new { Status = 400, Message = "Your account has no email address on file." });
+
+            // one code per minute
+            var since = await db.ExecuteScalarAsync<int?>(
+                "SELECT DATEDIFF(SECOND, SentAt, GETDATE()) FROM dbo.AdminPasswordOtps WHERE AdminId = @id", new { id = AdminId });
+            if (since != null && since < 60)
+                return StatusCode(429, new { Status = 429, Message = $"Please wait {60 - since} seconds before asking for a new code." });
+
+            var code = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6");
+            await db.ExecuteAsync(@"
+                MERGE dbo.AdminPasswordOtps AS t
+                USING (SELECT @id AS AdminId) AS s ON t.AdminId = s.AdminId
+                WHEN MATCHED THEN UPDATE SET CodeHash = @h, ExpiresAt = DATEADD(MINUTE, 10, GETDATE()), Attempts = 0, SentAt = GETDATE()
+                WHEN NOT MATCHED THEN INSERT (AdminId, CodeHash, ExpiresAt, Attempts, SentAt)
+                                      VALUES (@id, @h, DATEADD(MINUTE, 10, GETDATE()), 0, GETDATE());",
+                new { id = AdminId, h = BCrypt.Net.BCrypt.HashPassword(code) });
+
+            var sent = await _email.SendAsync(a.Email, "Your password change code", EmailTemplates.AdminPasswordCode(a.FullName, code));
+            if (!sent)
+                return StatusCode(500, new { Status = 500, Message = "We could not send the email. Please try again later." });
+
+            await Audit(db, AdminId, null, "Settings", "Requested a password change code");
+            return Done(new { email = MaskEmail(a.Email) }, "Code sent.");
+        }
+
+        [HttpPost("account/password/confirm")]
+        public async Task<IActionResult> ConfirmPasswordChange([FromBody] AdminPasswordConfirmRequest req)
+        {
+            var code = (req.Code ?? "").Trim();
             var neu = req.NewPassword ?? "";
 
+            if (code.Length != 6 || !code.All(char.IsDigit))
+                return BadRequest(new { Status = 400, Message = "Enter the 6-digit code from your email." });
             if (neu.Length < 8 || neu.Length > 72)
                 return BadRequest(new { Status = 400, Message = "The new password must be 8 to 72 characters." });
-            if (neu == cur)
-                return BadRequest(new { Status = 400, Message = "Choose a password different from the current one." });
 
             using var db = Db();
-            var hash = await db.QueryFirstOrDefaultAsync<string>(
-                "SELECT PasswordHash FROM dbo.Admins WHERE AdminId = @id", new { id = AdminId });
+            var o = await db.QueryFirstOrDefaultAsync<OtpRow>(@"
+                SELECT CodeHash, Attempts, CAST(CASE WHEN ExpiresAt > GETDATE() THEN 1 ELSE 0 END AS BIT) AS Valid
+                FROM dbo.AdminPasswordOtps WHERE AdminId = @id", new { id = AdminId });
 
-            if (hash == null || !BCrypt.Net.BCrypt.Verify(cur, hash))
+            if (o == null || !o.Valid || o.Attempts >= 5)
             {
-                await Audit(db, AdminId, null, "Settings", "Failed password change (wrong current password)", true);
-                return BadRequest(new { Status = 400, Message = "Your current password is incorrect." });
+                await db.ExecuteAsync("DELETE FROM dbo.AdminPasswordOtps WHERE AdminId = @id", new { id = AdminId });
+                return BadRequest(new { Status = 400, Message = "This code has expired. Please request a new one." });
             }
+
+            if (!BCrypt.Net.BCrypt.Verify(code, o.CodeHash))
+            {
+                await db.ExecuteAsync("UPDATE dbo.AdminPasswordOtps SET Attempts = Attempts + 1 WHERE AdminId = @id", new { id = AdminId });
+                await Audit(db, AdminId, null, "Settings", "Failed password change (wrong email code)", true);
+                return BadRequest(new { Status = 400, Message = "That code is incorrect." });
+            }
+
+            var oldHash = await db.QueryFirstOrDefaultAsync<string>(
+                "SELECT PasswordHash FROM dbo.Admins WHERE AdminId = @id", new { id = AdminId });
+            if (oldHash != null && BCrypt.Net.BCrypt.Verify(neu, oldHash))
+                return BadRequest(new { Status = 400, Message = "Choose a password different from your current one." });
 
             await db.ExecuteAsync("UPDATE dbo.Admins SET PasswordHash = @h WHERE AdminId = @id",
                 new { h = BCrypt.Net.BCrypt.HashPassword(neu), id = AdminId });
+            await db.ExecuteAsync("DELETE FROM dbo.AdminPasswordOtps WHERE AdminId = @id", new { id = AdminId });
 
-            await Audit(db, AdminId, null, "Settings", "Changed their password");
+            await Audit(db, AdminId, null, "Settings", "Changed their password (email code)");
             return Done(null, "Password changed.");
         }
 
@@ -630,9 +688,9 @@ namespace BarangayReportingAPI.Controllers
         public string? FullName { get; set; }
     }
 
-    public class AdminChangePasswordRequest
+    public class AdminPasswordConfirmRequest
     {
-        public string? CurrentPassword { get; set; }
+        public string? Code { get; set; }
         public string? NewPassword { get; set; }
     }
 

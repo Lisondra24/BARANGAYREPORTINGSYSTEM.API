@@ -17,7 +17,6 @@ namespace BarangayReportingAPI.Controllers
             _repo = repo;
         }
 
-        // POST api/EmailVerification/send-code    { "email": "..." }
         [HttpPost("send-code")]
         public async Task<IActionResult> SendCode([FromBody] SendEmailCodeRequest request)
         {
@@ -25,7 +24,7 @@ namespace BarangayReportingAPI.Controllers
             return StatusCode(result.Status, result);
         }
 
-        // POST api/EmailVerification/verify-code  { "email": "...", "code": "123456" }
+        
         [HttpPost("verify-code")]
         public async Task<IActionResult> VerifyCode([FromBody] VerifyEmailCodeRequest request)
         {

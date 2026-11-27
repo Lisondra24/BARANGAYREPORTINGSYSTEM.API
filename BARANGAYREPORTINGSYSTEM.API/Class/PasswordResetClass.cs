@@ -17,11 +17,13 @@ namespace BarangayReportingAPI.Class
 
         private readonly IConfiguration _configuration;
         private readonly IEmailService _email;
+        private readonly IHttpContextAccessor _http;
 
-        public PasswordResetClass(IConfiguration config, IEmailService email)
+        public PasswordResetClass(IConfiguration config, IEmailService email, IHttpContextAccessor http)
         {
             _configuration = config;
             _email = email;
+            _http = http;
         }
 
         private SqlConnection Db() =>
@@ -40,6 +42,22 @@ namespace BarangayReportingAPI.Class
             public string CodeHash { get; set; } = string.Empty;
             public bool IsExpired { get; set; }
             public int Attempts { get; set; }
+        }
+
+        // writes a line in the audit log (the admin and the resident can see it)
+        private async Task Audit(SqlConnection db, string? userName, string details, bool failed = false, int? userId = null)
+        {
+            try
+            {
+                if (details.Length > 500) details = details.Substring(0, 500);
+                if (userName != null && userName.Length > 150) userName = userName.Substring(0, 150);
+                var ip = _http.HttpContext?.Connection.RemoteIpAddress?.ToString();
+                await db.ExecuteAsync(@"
+                    INSERT INTO dbo.AuditLogs (AdminId, UserName, Category, Details, IpAddress, IsFailed, UserId)
+                    VALUES (NULL, @userName, 'Login', @details, @ip, @failed, @userId)",
+                    new { userName, details, ip, failed, userId });
+            }
+            catch { }
         }
 
         // ---------- step 1: send the 6-digit code ----------
@@ -104,6 +122,8 @@ namespace BarangayReportingAPI.Class
 
                 var body = EmailTemplates.PasswordResetCode(user.FullName, code);
                 await _email.SendAsync(user.Email, "Your password reset code", body);
+
+                await Audit(db, user.FullName, "Password reset code requested (forgot password)", false, user.UserId);
 
                 service.Status = 200;
                 service.Message = genericMessage;
@@ -173,6 +193,29 @@ namespace BarangayReportingAPI.Class
                 await db.ExecuteAsync(
                     "UPDATE dbo.PasswordResets SET IsUsed = 1 WHERE UserId = @UserId AND IsUsed = 0",
                     new { check.UserId });
+
+                // Security: sign the resident out on every phone (a stolen session dies here)
+                await db.ExecuteAsync(
+                    "DELETE FROM dbo.UserSessions WHERE UserId = @UserId", new { check.UserId });
+
+                var u = await db.QueryFirstOrDefaultAsync(
+                    "SELECT FullName, Username, Email FROM dbo.Users WHERE UserId = @UserId", new { check.UserId });
+
+                // The resident proved they own the email, so remove any login lockout
+                try
+                {
+                    if (u != null)
+                    {
+                        string un = ((string)u.Username).Trim().ToLowerInvariant();
+                        string em = ((string)u.Email).Trim().ToLowerInvariant();
+                        await db.ExecuteAsync(
+                            "DELETE FROM dbo.LoginAttempts WHERE Identifier IN (@un, @em)", new { un, em });
+                    }
+                }
+                catch { }
+
+                await Audit(db, u != null ? (string)u.FullName : null,
+                    "Password reset completed with email code. All sessions signed out.", false, check.UserId);
 
                 service.Status = 200;
                 service.Message = "Password has been reset. You can now log in.";

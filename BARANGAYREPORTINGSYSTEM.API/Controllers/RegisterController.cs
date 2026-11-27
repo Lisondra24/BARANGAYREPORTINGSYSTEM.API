@@ -40,7 +40,6 @@ namespace BarangayReportingAPI.Controllers
             if (!ModelState.IsValid)
                 return BadRequest(new { Status = 400, Message = "Invalid input." });
 
-            // NEW: the email must be verified first (checked BEFORE any photo is saved)
             if (!await _emailVerification.IsTokenValid(request.Email, request.EmailVerificationToken))
                 return StatusCode(403, new
                 {
@@ -64,7 +63,7 @@ namespace BarangayReportingAPI.Controllers
 
             if (result.Status == 200)
             {
-                // NEW: the token can only be used once
+                
                 await _emailVerification.ConsumeToken(request.Email, request.EmailVerificationToken);
 
                 var sent = await _email.SendAsync(

@@ -54,7 +54,7 @@ namespace BarangayReportingAPI.Class
 
         // Residents have no AdminId, so their rows are saved with AdminId = NULL and the resident's name.
         // Never throws, so a logging problem can't break the login.
-        private async Task Audit(string? userName, string details, bool failed = false)
+        private async Task Audit(string? userName, string details, bool failed = false, int? userId = null)
         {
             try
             {
@@ -62,9 +62,9 @@ namespace BarangayReportingAPI.Class
                 if (userName != null && userName.Length > 150) userName = userName.Substring(0, 150);
                 var ip = _http.HttpContext?.Connection.RemoteIpAddress?.ToString();
                 await conn.ExecuteAsync(@"
-                    INSERT INTO dbo.AuditLogs (AdminId, UserName, Category, Details, IpAddress, IsFailed)
-                    VALUES (NULL, @userName, 'Login', @details, @ip, @failed)",
-                    new { userName, details, ip, failed });
+                    INSERT INTO dbo.AuditLogs (AdminId, UserName, Category, Details, IpAddress, IsFailed, UserId)
+                    VALUES (NULL, @userName, 'Login', @details, @ip, @failed, @userId)",
+                    new { userName, details, ip, failed, userId });
             }
             catch { }
         }
@@ -96,7 +96,7 @@ namespace BarangayReportingAPI.Class
 
                 if (result == null || !BCrypt.Net.BCrypt.Verify(password, result.PasswordHash))
                 {
-                    await Audit(result?.FullName ?? emailOrUsername, "Failed sign-in attempt (mobile app)", true);
+                    await Audit(result?.FullName ?? emailOrUsername, "Failed sign-in attempt (mobile app)", true, result?.UserId);
 
                     // remember this wrong try
                     await conn.ExecuteAsync(
@@ -112,7 +112,7 @@ namespace BarangayReportingAPI.Class
                     if (left <= 0)
                     {
                         await Audit(result?.FullName ?? emailOrUsername,
-                            $"Login locked for {LockMinutes} minutes after {MaxFailedLogins} failed sign-ins", true);
+                            $"Login locked for {LockMinutes} minutes after {MaxFailedLogins} failed sign-ins", true, result?.UserId);
                         service.Status = 429;
                         service.Message = $"Too many failed attempts. Try again in {LockMinutes} minutes.";
                         return service;
@@ -174,7 +174,7 @@ namespace BarangayReportingAPI.Class
 
                     if (existing != null && existing.IsActive && existing.DeviceId != deviceId)
                     {
-                        await Audit(result.FullName, $"Blocked sign-in on \"{dev}\": already logged in on \"{existing.DeviceName}\"", true);
+                        await Audit(result.FullName, $"Blocked sign-in on \"{dev}\": already logged in on \"{existing.DeviceName}\"", true, result.UserId);
                         service.Status = 409;
                         service.Message = $"This account is already logged in on \"{existing.DeviceName}\". Log out there first.";
                         return service;
@@ -198,7 +198,7 @@ namespace BarangayReportingAPI.Class
                 }
 
                 await conn.ExecuteAsync("UPDATE dbo.Users SET LastLoginAt = GETDATE() WHERE UserId = @Id", new { Id = result.UserId });
-                await Audit(result.FullName, string.IsNullOrWhiteSpace(deviceId) ? "Signed in (mobile app)" : $"Signed in on {dev}");
+                await Audit(result.FullName, string.IsNullOrWhiteSpace(deviceId) ? "Signed in (mobile app)" : $"Signed in on {dev}", false, result.UserId);
 
                 service.Status = 200;
                 service.Data = new { result.UserId, result.FullName, result.PurokId, result.PurokName, result.Email, result.Username, result.VerificationStatus };
@@ -232,7 +232,7 @@ namespace BarangayReportingAPI.Class
                 "DELETE FROM dbo.UserSessions WHERE UserId = @userId AND SessionToken = @sid",
                 new { userId, sid });
 
-            if (info != null) await Audit((string)info.FullName, $"Signed out on {(string)info.DeviceName}");
+            if (info != null) await Audit((string)info.FullName, $"Signed out on {(string)info.DeviceName}", false, userId);
         }
 
         private string GenerateToken(UserLoginModel user, string? sid = null)

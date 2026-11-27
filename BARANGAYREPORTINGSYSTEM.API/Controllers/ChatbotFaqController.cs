@@ -26,7 +26,7 @@ namespace BarangayReportingAPI.Controllers
             return StatusCode(result.Status, result);
         }
 
-        // Only the admin (PHP web panel) can add, edit, or delete.
+  
         [Authorize(Roles = "Admin")]
         [HttpPost]
         public async Task<IActionResult> PostFaq([FromBody] ChatbotFaqRequestModel request)

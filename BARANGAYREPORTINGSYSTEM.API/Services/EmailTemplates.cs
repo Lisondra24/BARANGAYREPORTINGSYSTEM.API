@@ -52,6 +52,14 @@ namespace BARANGAYREPORTINGSYSTEM.API.Services
                 "<p style='margin:0 0 14px;font-size:20px;font-weight:bold;color:#1b2466;'>Hello " + name + ",</p><p style='margin:0 0 20px;'>We received a request to reset your <b>ManguikayConnect</b> password. Enter this code in the app:</p><table role='presentation' width='100%' cellpadding='0' cellspacing='0' style='background:#f6f7fb;border-left:4px solid #e9a935;border-radius:8px;margin:0 0 20px;'><tr><td align='center' style='padding:20px 18px;'><div style='font-size:12px;color:#6b7280;padding-bottom:8px;'>YOUR 6-DIGIT CODE</div><div style='font-size:34px;font-weight:bold;letter-spacing:10px;color:#1b2466;'>" + code + "</div></td></tr></table><p style='margin:0 0 20px;'>This code expires in <b>10 minutes</b>. If you did not ask for this, you can ignore this email and your password will stay the same. Never share this code with anyone.</p><p style='margin:0;color:#6b7280;font-size:13px;'>- Barangay Manguikay</p>");
         }
 
+        public static string AdminPasswordCode(string fullName, string code)
+        {
+            var name = WebUtility.HtmlEncode(fullName);
+            return Layout(
+                "Your password change code.",
+                "<p style='margin:0 0 14px;font-size:20px;font-weight:bold;color:#1b2466;'>Hello " + name + ",</p><p style='margin:0 0 20px;'>We received a request to change the password of your <b>administrator account</b>. Enter this code on the Settings page:</p><table role='presentation' width='100%' cellpadding='0' cellspacing='0' style='background:#f6f7fb;border-left:4px solid #e9a935;border-radius:8px;margin:0 0 20px;'><tr><td align='center' style='padding:20px 18px;'><div style='font-size:12px;color:#6b7280;padding-bottom:8px;'>YOUR 6-DIGIT CODE</div><div style='font-size:34px;font-weight:bold;letter-spacing:10px;color:#1b2466;'>" + code + "</div></td></tr></table><p style='margin:0 0 20px;'>This code expires in <b>10 minutes</b>. If you did not ask for this, ignore this email and change your password, because someone may know it. Never share this code.</p><p style='margin:0;color:#6b7280;font-size:13px;'>- Barangay Manguikay</p>");
+        }
+
         public static string EmailVerificationCode(string code)
         {
             return Layout(
