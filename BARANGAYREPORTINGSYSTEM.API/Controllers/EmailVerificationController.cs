@@ -12,7 +12,7 @@ namespace BarangayReportingAPI.Controllers
     {
         private readonly IEmailVerificationRepository _repo;
 
-        public EmailVerificationController(IEmailVerificationRepository repo)
+        public EmailVerificationController(IEmailVerificationRepository repo) 
         {
             _repo = repo;
         }
